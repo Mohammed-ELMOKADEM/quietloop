@@ -9,7 +9,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.IBinder
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
+import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -105,12 +109,33 @@ class SoundMixerService : Service() {
     private val players = mutableMapOf<String, ExoPlayer>()
     private var timerJob: Job? = null
     private var fadeOutSeconds: Int = 30
+    private lateinit var mediaSession: MediaSessionCompat
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
+        mediaSession = MediaSessionCompat(this, "QuietLoopSession").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() {
+                    if (!MixerController.state.value.isPlaying) {
+                        MixerController.togglePlayPause(this@SoundMixerService)
+                    }
+                }
+
+                override fun onPause() {
+                    if (MixerController.state.value.isPlaying) {
+                        MixerController.togglePlayPause(this@SoundMixerService)
+                    }
+                }
+
+                override fun onStop() {
+                    MixerController.stopAll(this@SoundMixerService)
+                }
+            })
+            isActive = true
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -314,8 +339,42 @@ class SoundMixerService : Service() {
     }
 
     private fun updateNotification() {
+        updateMediaSessionState()
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun updateMediaSessionState() {
+        val state = MixerController.state.value
+        val playbackState = if (state.isPlaying) {
+            PlaybackStateCompat.STATE_PLAYING
+        } else {
+            PlaybackStateCompat.STATE_PAUSED
+        }
+        val actions = PlaybackStateCompat.ACTION_PLAY or
+            PlaybackStateCompat.ACTION_PAUSE or
+            PlaybackStateCompat.ACTION_PLAY_PAUSE or
+            PlaybackStateCompat.ACTION_STOP
+
+        mediaSession.setPlaybackState(
+            PlaybackStateCompat.Builder()
+                .setActions(actions)
+                .setState(playbackState, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+                .build()
+        )
+
+        val timerText = state.timerRemainingSeconds?.let { sec ->
+            val mins = sec / 60
+            val remSec = sec % 60
+            String.format(Locale.US, " · Timer %02d:%02d", mins, remSec)
+        } ?: ""
+
+        mediaSession.setMetadata(
+            MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, "QuietLoop (${state.activeTracks.size} active)")
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, (if (state.isPlaying) "Playing" else "Paused") + timerText)
+                .build()
+        )
     }
 
     private fun buildNotification(): Notification {
@@ -327,14 +386,14 @@ class SoundMixerService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val playPauseIntent = PendingIntent.getService(
+        val playPauseIntent = PendingIntent.getForegroundService(
             this,
             1,
             Intent(this, SoundMixerService::class.java).apply { action = ACTION_TOGGLE_PLAY_PAUSE },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val stopIntent = PendingIntent.getService(
+        val stopIntent = PendingIntent.getForegroundService(
             this,
             2,
             Intent(this, SoundMixerService::class.java).apply { action = ACTION_STOP_ALL },
@@ -348,17 +407,27 @@ class SoundMixerService : Service() {
         } ?: ""
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(if (state.isPlaying) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause)
             .setContentTitle("QuietLoop (${state.activeTracks.size} active)")
             .setContentText((if (state.isPlaying) "Playing" else "Paused") + timerText)
             .setContentIntent(openAppIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(state.isPlaying)
+            .setStyle(
+                MediaStyle()
+                    .setMediaSession(mediaSession.sessionToken)
+                    .setShowActionsInCompactView(0, 1)
+            )
             .addAction(
-                0,
+                if (state.isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
                 if (state.isPlaying) "Pause" else "Play",
                 playPauseIntent
             )
-            .addAction(0, "Stop", stopIntent)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Stop",
+                stopIntent
+            )
             .build()
     }
 
@@ -367,6 +436,8 @@ class SoundMixerService : Service() {
         timerJob?.cancel()
         players.values.forEach { it.release() }
         players.clear()
+        mediaSession.isActive = false
+        mediaSession.release()
         serviceScope.cancel()
     }
 
